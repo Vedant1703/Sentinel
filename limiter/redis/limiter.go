@@ -2,13 +2,14 @@ package redislimiter
 
 import (
 	"context"
-	"log"
-	"os"
-	"strings"
+	_ "embed"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+//go:embed ratelimit.lua
+var rateLimitLuaScript string
 
 type Limiter struct {
 	client *redis.Client
@@ -17,46 +18,18 @@ type Limiter struct {
 	window time.Duration
 }
 
-func NewLimiter(limit int, window time.Duration) *Limiter {
-	addr := os.Getenv("REDIS_ADDR")
-	if addr == "" {
-		addr = "localhost:6379"
-	}
-
-	var opts *redis.Options
-	var err error
-
-	if strings.HasPrefix(addr, "redis://") || strings.HasPrefix(addr, "rediss://") {
-		opts, err = redis.ParseURL(addr)
-		if err != nil {
-			log.Fatalf("invalid redis url: %v", err)
-		}
-	} else {
-		opts = &redis.Options{
-			Addr: addr,
-		}
-	}
-
-	rdb := redis.NewClient(opts)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		log.Fatalf("redis connection failed: %v", err)
-	}
-
-	scriptBytes, err := os.ReadFile("redis/ratelimit.lua")
-	if err != nil {
-		log.Fatalf("failed to load lua script: %v", err)
-	}
-
+func NewLimiter(client *redis.Client, script *redis.Script, limit int, window time.Duration) *Limiter {
 	return &Limiter{
-		client: rdb,
-		script: redis.NewScript(string(scriptBytes)),
+		client: client,
+		script: script,
 		limit:  limit,
 		window: window,
 	}
+}
+
+// GetEmbeddedScript returns a loaded redis.Script from the embedded content
+func GetEmbeddedScript() *redis.Script {
+	return redis.NewScript(rateLimitLuaScript)
 }
 
 func (l *Limiter) Allow(key string) (bool, error) {

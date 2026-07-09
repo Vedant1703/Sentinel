@@ -5,8 +5,7 @@
 local current = redis.call("GET", KEYS[1])
 
 if not current then
-  redis.call("SET", KEYS[1], 1)
-  redis.call("EXPIRE", KEYS[1], ARGV[1])
+  redis.call("SET", KEYS[1], 1, "EX", ARGV[1])
   return 1
 end
 

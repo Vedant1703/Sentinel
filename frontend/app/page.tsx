@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Activity, ShieldAlert, ShieldCheck } from "lucide-react";
 import { motion } from "framer-motion";
@@ -22,6 +22,7 @@ export default function Home() {
   const [metrics, setMetrics] = useState<Metrics>({ allowed_requests: 0, blocked_requests: 0, redis_errors: 0 });
   const [history, setHistory] = useState<DataPoint[]>([]);
   const [isConnected, setIsConnected] = useState(false);
+  const lastMetricsRef = useRef<Metrics | null>(null);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -34,10 +35,34 @@ export default function Home() {
 
           setHistory((prev) => {
             const now = new Date().toLocaleTimeString();
+            let allowedDelta = 0;
+            let blockedDelta = 0;
+
+            if (lastMetricsRef.current) {
+              // Calculate rates since last tick. If the counter reset (e.g. server restarted), delta is just the raw value.
+              if (data.allowed_requests >= lastMetricsRef.current.allowed_requests) {
+                allowedDelta = data.allowed_requests - lastMetricsRef.current.allowed_requests;
+              } else {
+                allowedDelta = data.allowed_requests;
+              }
+
+              if (data.blocked_requests >= lastMetricsRef.current.blocked_requests) {
+                blockedDelta = data.blocked_requests - lastMetricsRef.current.blocked_requests;
+              } else {
+                blockedDelta = data.blocked_requests;
+              }
+            } else {
+              // For the very first data point, delta is 0 to avoid a large sudden peak on loading
+              allowedDelta = 0;
+              blockedDelta = 0;
+            }
+
+            lastMetricsRef.current = data;
+
             const newPoint = { 
               time: now, 
-              allowed: data.allowed_requests, 
-              blocked: data.blocked_requests 
+              allowed: allowedDelta, 
+              blocked: blockedDelta 
             };
             // Keep last 20 points
             const newHistory = [...prev, newPoint];

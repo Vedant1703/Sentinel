@@ -11,7 +11,7 @@ import (
 //		}
 //		return "ip:" + r.RemoteAddr
 //	}
-func ExtractKey(r *http.Request) string {
+func ExtractKey(r *http.Request, path string) string {
 	if userID := r.Header.Get("X-User-ID"); userID != "" {
 		return "user:" + userID
 	}
@@ -21,5 +21,5 @@ func ExtractKey(r *http.Request) string {
 		ip = r.RemoteAddr
 	}
 
-	return "ip:" + ip + ":path:" + r.URL.Path
+	return "ip:" + ip + ":path:" + path
 }
