@@ -14,6 +14,7 @@ interface Log {
 export default function Playground() {
   const [logs, setLogs] = useState<Log[]>([]);
   const [isAttacking, setIsAttacking] = useState(false);
+  const [targetPath, setTargetPath] = useState("/playground");
   const [stats, setStats] = useState({ sent: 0, allowed: 0, blocked: 0 });
   const attackRef = useRef<NodeJS.Timeout | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -43,8 +44,7 @@ export default function Playground() {
 
   const fireRequest = async () => {
     try {
-      // Use a specific path so we can rate limit it specifically
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"}/playground`);
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"}${targetPath}`);
       if (res.ok) {
         addLog(200);
       } else {
@@ -89,6 +89,21 @@ export default function Playground() {
                 </div>
               </div>
 
+              <div className="mb-6 text-left">
+                <label className="block text-sm font-medium text-gray-400 mb-2">Simulated Target Path</label>
+                <select 
+                  value={targetPath}
+                  onChange={(e) => setTargetPath(e.target.value)}
+                  disabled={isAttacking}
+                  className="w-full rounded-lg bg-black/50 border border-border px-4 py-3 text-white focus:border-primary focus:outline-none disabled:opacity-50"
+                >
+                  <option value="/playground">/playground (Test Route)</option>
+                  <option value="/login">/login</option>
+                  <option value="/search">/search</option>
+                  <option value="/random">/random (Default / Fallback Route)</option>
+                </select>
+              </div>
+
               <button
                 onClick={toggleAttack}
                 className={`group relative flex w-full items-center justify-center gap-3 rounded-lg px-8 py-4 text-lg font-bold transition-all ${
@@ -108,7 +123,7 @@ export default function Playground() {
                 )}
               </button>
               <p className="mt-4 text-sm text-gray-500">
-                Sends 20 requests/second to localhost:8080
+                Sends 20 requests/second to http://localhost:8080{targetPath}
               </p>
             </div>
 
