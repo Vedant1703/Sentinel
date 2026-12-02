@@ -1,15 +1,25 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-import { Play, Square, ShieldAlert, ShieldCheck, Zap } from "lucide-react";
+import { Play, Square, Zap } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import { API_URL } from "@/lib/api";
 
 interface Log {
   id: number;
   status: number;
   time: string;
   msg: string;
+  remaining: string | null;
+  node: string | null;
 }
+
+const MESSAGES: Record<number, string> = {
+  200: "Request Allowed",
+  429: "Rate Limit Exceeded",
+  503: "Rate Limiter Unavailable",
+  0: "Network Error",
+};
 
 export default function Playground() {
   const [logs, setLogs] = useState<Log[]>([]);
@@ -26,35 +36,36 @@ export default function Playground() {
     }
   }, [logs]);
 
-  const addLog = (status: number) => {
+  const addLog = (status: number, remaining: string | null = null, node: string | null = null) => {
     const now = new Date().toLocaleTimeString();
-    const msg = status === 200 ? "Request Allowed" : "Rate Limit Exceeded";
-    
+    const msg = MESSAGES[status] ?? `HTTP ${status}`;
+
     setLogs((prev) => {
-      const newLog = { id: Date.now() + Math.random(), status, time: now, msg };
+      const newLog = { id: Date.now() + Math.random(), status, time: now, msg, remaining, node };
       return [...prev.slice(-49), newLog]; // Keep last 50 logs
     });
 
     setStats(prev => ({
       sent: prev.sent + 1,
       allowed: status === 200 ? prev.allowed + 1 : prev.allowed,
-      blocked: status === 429 ? prev.blocked + 1 : prev.blocked
+      blocked: status !== 200 ? prev.blocked + 1 : prev.blocked
     }));
   };
 
   const fireRequest = async () => {
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"}${targetPath}`);
-      if (res.ok) {
-        addLog(200);
-      } else {
-        addLog(res.status);
-      }
+      const res = await fetch(`${API_URL}${targetPath}`);
+      addLog(res.status, res.headers.get("RateLimit-Remaining"), res.headers.get("X-Sentinel-Node"));
     } catch (error) {
       console.error(error);
-      addLog(500);
+      addLog(0);
     }
   };
+
+  // Stop firing if the user navigates away mid-simulation.
+  useEffect(() => () => {
+    if (attackRef.current) clearInterval(attackRef.current);
+  }, []);
 
   const toggleAttack = () => {
     if (isAttacking) {
@@ -123,7 +134,7 @@ export default function Playground() {
                 )}
               </button>
               <p className="mt-4 text-sm text-gray-500">
-                Sends 20 requests/second to http://localhost:8080{targetPath}
+                Sends 20 requests/second to {API_URL}{targetPath}
               </p>
             </div>
 
@@ -163,6 +174,8 @@ export default function Playground() {
                         {log.status}
                       </span>
                       <span>{log.msg}</span>
+                      {log.remaining !== null && <span className="text-gray-500">remaining={log.remaining}</span>}
+                      {log.node && <span className="ml-auto text-gray-600">{log.node}</span>}
                    </motion.div>
                  ))}
                  {logs.length === 0 && (
