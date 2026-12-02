@@ -1,0 +1,50 @@
+# Example Sentinel configuration. Pass with -config or CONFIG_FILE.
+# Every setting can also be overridden by an environment variable (see README).
+
+listen_addr: ":8080"
+redis_addr: "localhost:6379"
+redis_timeout: 50ms
+
+# What to do when Redis is unreachable:
+#   open   - allow every request (availability first)
+#   closed - reject with 503 (protection first)
+#   local  - enforce the same rules per node, in memory (the default)
+failure_mode: local
+
+allowed_origins: ["http://localhost:3000"]
+
+# Only these peers may set X-Forwarded-For and the identity header.
+trusted_proxies: []
+identity_header: X-User-ID
+
+# Forward allowed requests here. Empty: answer with a small JSON message.
+upstream_url: ""
+
+log_level: info
+
+# Per-node, in-memory burst layer, checked before Redis.
+burst:
+  enabled: true
+  capacity: 20   # requests a client may send at once
+  rate: 100      # sustained requests per second per client
+
+# Used for paths no route matches.
+default:
+  limit: 100
+  window: 1m
+  algorithm: sliding_window
+
+# Longest path-segment prefix wins: /api matches /api/users but not /apiary.
+routes:
+  /login:
+    limit: 5
+    window: 1m
+    algorithm: fixed_window
+  /search:
+    limit: 50
+    window: 1m
+    algorithm: sliding_window
+  /playground:
+    limit: 100
+    window: 1m
+    algorithm: token_bucket

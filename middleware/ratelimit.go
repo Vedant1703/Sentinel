@@ -1,137 +1,148 @@
+// Package middleware contains Sentinel's HTTP middleware: client
+// identification, CORS and the two-layer rate limiter.
 package middleware
 
 import (
-	"log"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
-	"sync"
+	"strconv"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
-	"github.com/Vedant/distributed-rate-limiter/config"
-	"github.com/Vedant/distributed-rate-limiter/limiter"
-	burstlimiter "github.com/Vedant/distributed-rate-limiter/limiter/burst"
-	redislimiter "github.com/Vedant/distributed-rate-limiter/limiter/redis"
-	"github.com/Vedant/distributed-rate-limiter/metrics"
+	"github.com/Vedant1703/Sentinel/config"
+	"github.com/Vedant1703/Sentinel/limiter"
+	"github.com/Vedant1703/Sentinel/limiter/breaker"
+	"github.com/Vedant1703/Sentinel/metrics"
+	"github.com/Vedant1703/Sentinel/rules"
 )
 
-type RateLimitMiddleware struct {
-	mu            sync.RWMutex
-	burstLimiter  limiter.RateLimiter
-	redisLimiters map[string]limiter.RateLimiter
-	cfg           config.Config
-	failOpen      bool
-	client        *redis.Client
-	script        *redis.Script
+// RateLimiter checks each request in two layers:
+//
+//  1. Burst (optional): an in-memory token bucket per client on this node.
+//     Costs nanoseconds and stops a single client's spike before it reaches
+//     Redis.
+//  2. Global: the matched route's rule, enforced in Redis so the quota is
+//     shared by every node.
+//
+// If Redis fails or its circuit breaker is open, FailureMode decides: let the
+// request through, reject it, or enforce the same rule per node in memory.
+type RateLimiter struct {
+	Rules     *rules.Store
+	Global    limiter.Limiter // nil: no Redis, always use the failure mode
+	Burst     limiter.Limiter // nil: burst layer disabled
+	BurstRule config.Rule
+	Fallback  limiter.Limiter // used in FailLocal mode
+	Breaker   *breaker.Breaker
+	Mode      config.FailureMode
+	Timeout   time.Duration
+	Keys      *KeyExtractor
+	Metrics   *metrics.Metrics
+	Log       *slog.Logger
 }
 
-func NewRateLimitMiddleware(
-	client *redis.Client,
-	script *redis.Script,
-	burst *burstlimiter.Limiter,
-	cfg config.Config,
-	failOpen bool,
-) *RateLimitMiddleware {
-
-	redisLimiters := make(map[string]limiter.RateLimiter)
-
-	for route, rule := range cfg.Routes {
-		redisLimiters[route] = redislimiter.NewLimiter(client, script, rule.Limit, rule.Window)
-	}
-
-	// default limiter
-	redisLimiters["default"] = redislimiter.NewLimiter(
-		client,
-		script,
-		cfg.Default.Limit,
-		cfg.Default.Window,
-	)
-
-	return &RateLimitMiddleware{
-		burstLimiter:  burst,
-		redisLimiters: redisLimiters,
-		cfg:           cfg,
-		failOpen:      failOpen,
-		client:        client,
-		script:        script,
-	}
-}
-
-// UpdateConfig dynamically updates the rate limit for a specific route
-func (rl *RateLimitMiddleware) UpdateConfig(path string, limit int, window time.Duration) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	rl.redisLimiters[path] = redislimiter.NewLimiter(rl.client, rl.script, limit, window)
-	log.Printf("UPDATED config for path=%s: limit=%d window=%v\n", path, limit, window)
-}
-
-func (rl *RateLimitMiddleware) Middleware(next http.Handler) http.Handler {
+// Wrap returns next guarded by the rate limiter.
+func (rl *RateLimiter) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		route, rule := rl.Rules.Snapshot().Match(r.URL.Path)
+		id := rl.Keys.Identity(r)
 
-		path := r.URL.Path
-
-		// Choose route limiter (using longest prefix matching)
-		rl.mu.RLock()
-		limiter, ok := rl.redisLimiters[path]
-		matchedPath := path
-		if !ok {
-			// Find longest prefix match
-			longestPrefix := ""
-			for prefix := range rl.redisLimiters {
-				if prefix != "default" && len(prefix) > len(longestPrefix) && len(path) >= len(prefix) && path[:len(prefix)] == prefix {
-					longestPrefix = prefix
-				}
-			}
-			if longestPrefix != "" {
-				limiter = rl.redisLimiters[longestPrefix]
-				matchedPath = longestPrefix
-			} else {
-				limiter = rl.redisLimiters["default"]
-				matchedPath = "default"
-			}
-		}
-		rl.mu.RUnlock()
-
-		key := ExtractKey(r, matchedPath)
-
-		// 1️⃣ Burst limiter
-		allowedBurst, err := rl.burstLimiter.Allow(key)
-		if err != nil {
-			log.Printf("BURST ERROR key=%s path=%s err=%v\n", key, path, err)
-			metrics.IncErrors()
-			if !rl.failOpen {
-				http.Error(w, "rate limiter unavailable", http.StatusServiceUnavailable)
+		if rl.Burst != nil {
+			res, _ := rl.Burst.Allow(r.Context(), id, rl.BurstRule)
+			if !res.Allowed {
+				rl.reject(w, r, route, id, metrics.LayerBurst, res)
 				return
 			}
-		} else if !allowedBurst {
-			log.Printf("BLOCKED burst key=%s path=%s\n", key, path)
-			metrics.IncBlocked()
-			metrics.IncRouteBlocked(path)
-			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
-			return
 		}
 
-		// 2️⃣ Redis limiter check
-		allowed, err := limiter.Allow(key)
+		res, layer, err := rl.check(r.Context(), route+"|"+id, rule)
 		if err != nil {
-			log.Printf("REDIS ERROR key=%s path=%s err=%v\n", key, path, err)
-			metrics.IncErrors()
-
-			if !rl.failOpen {
-				http.Error(w, "rate limiter unavailable", http.StatusServiceUnavailable)
-				return
-			}
-		} else if !allowed {
-			log.Printf("BLOCKED redis key=%s path=%s\n", key, path)
-			metrics.IncBlocked()
-			metrics.IncRouteBlocked(path)
-			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+			rl.Metrics.Observe(route, metrics.Blocked, layer)
+			writeJSONError(w, http.StatusServiceUnavailable, "rate limiter unavailable", 0)
 			return
 		}
-
-		metrics.IncAllowed()
-		metrics.IncRouteAllowed(path)
+		if !res.Allowed {
+			rl.reject(w, r, route, id, layer, res)
+			return
+		}
+		rl.Metrics.Observe(route, metrics.Allowed, layer)
+		if layer != metrics.LayerFailOpen {
+			setRateLimitHeaders(w.Header(), rule, res)
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+var errFailClosed = errors.New("redis unavailable and failure mode is closed")
+
+// check runs the global limiter, falling back according to rl.Mode.
+func (rl *RateLimiter) check(ctx context.Context, key string, rule config.Rule) (limiter.Result, string, error) {
+	if rl.Global != nil && rl.Breaker.Allow() {
+		cctx, cancel := context.WithTimeout(ctx, rl.Timeout)
+		start := time.Now()
+		res, err := rl.Global.Allow(cctx, key, rule)
+		cancel()
+		rl.Metrics.CheckDuration("redis", time.Since(start).Seconds())
+		if err == nil {
+			rl.Breaker.Success()
+			return res, metrics.LayerGlobal, nil
+		}
+		if ctx.Err() != nil {
+			// The client went away; that says nothing about Redis' health.
+			rl.Breaker.Success()
+			return limiter.Result{}, metrics.LayerGlobal, ctx.Err()
+		}
+		rl.Breaker.Failure()
+		rl.Metrics.RedisError()
+		rl.Log.Warn("redis check failed", "err", err, "mode", rl.Mode)
+	}
+
+	switch rl.Mode {
+	case config.FailOpen:
+		return limiter.Result{Allowed: true, Limit: rule.Limit}, metrics.LayerFailOpen, nil
+	case config.FailLocal:
+		start := time.Now()
+		res, err := rl.Fallback.Allow(ctx, key, rule)
+		rl.Metrics.CheckDuration("local", time.Since(start).Seconds())
+		return res, metrics.LayerFallback, err
+	default:
+		return limiter.Result{}, metrics.LayerFailShut, errFailClosed
+	}
+}
+
+func (rl *RateLimiter) reject(w http.ResponseWriter, r *http.Request, route, id, layer string, res limiter.Result) {
+	rl.Metrics.Observe(route, metrics.Blocked, layer)
+	rl.Log.Debug("blocked", "route", route, "client", id, "layer", layer, "path", r.URL.Path)
+	rule := rl.BurstRule
+	if layer != metrics.LayerBurst {
+		_, rule = rl.Rules.Snapshot().Match(r.URL.Path)
+	}
+	setRateLimitHeaders(w.Header(), rule, res)
+	w.Header().Set("Retry-After", strconv.Itoa(ceilSeconds(res.RetryAfter)))
+	writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded", res.RetryAfter)
+}
+
+// setRateLimitHeaders follows the IETF RateLimit header fields draft.
+func setRateLimitHeaders(h http.Header, rule config.Rule, res limiter.Result) {
+	h.Set("RateLimit-Limit", strconv.Itoa(res.Limit))
+	h.Set("RateLimit-Remaining", strconv.Itoa(max(res.Remaining, 0)))
+	h.Set("RateLimit-Reset", strconv.Itoa(ceilSeconds(res.ResetAfter)))
+	h.Set("RateLimit-Policy", fmt.Sprintf("%d;w=%d", rule.Limit, ceilSeconds(rule.Window)))
+}
+
+func ceilSeconds(d time.Duration) int {
+	return int(math.Ceil(d.Seconds()))
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string, retry time.Duration) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	body := map[string]any{"error": msg}
+	if retry > 0 {
+		body["retry_after_ms"] = retry.Milliseconds()
+	}
+	_ = json.NewEncoder(w).Encode(body)
 }
