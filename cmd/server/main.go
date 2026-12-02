@@ -1,120 +1,126 @@
+// Command server runs a Sentinel node.
 package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"log"
+	"errors"
+	"flag"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Vedant1703/Sentinel/app"
 	"github.com/Vedant1703/Sentinel/config"
-	burstlimiter "github.com/Vedant1703/Sentinel/limiter/burst"
 	redislimiter "github.com/Vedant1703/Sentinel/limiter/redis"
-	"github.com/Vedant1703/Sentinel/metrics"
-	"github.com/Vedant1703/Sentinel/middleware"
 )
 
-func initRedis(failOpen bool) *redis.Client {
-	addr := os.Getenv("REDIS_ADDR")
-	if addr == "" {
-		addr = "localhost:6379"
+func main() {
+	if err := run(); err != nil {
+		slog.Error("sentinel stopped", "err", err)
+		os.Exit(1)
 	}
-
-	var opts *redis.Options
-	var err error
-
-	if strings.HasPrefix(addr, "redis://") || strings.HasPrefix(addr, "rediss://") {
-		opts, err = redis.ParseURL(addr)
-		if err != nil {
-			log.Fatalf("invalid redis url: %v", err)
-		}
-	} else {
-		opts = &redis.Options{
-			Addr: addr,
-		}
-	}
-
-	rdb := redis.NewClient(opts)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		if failOpen {
-			log.Printf("WARNING: redis connection failed: %v. Running in FAIL-OPEN mode.", err)
-		} else {
-			log.Fatalf("redis connection failed: %v", err)
-		}
-	}
-
-	return rdb
 }
 
-func main() {
-	failOpen := true
+func run() error {
+	configPath := flag.String("config", os.Getenv("CONFIG_FILE"), "path to a YAML config file")
+	flag.Parse()
 
-	// Initialize shared Redis client and loaded script
-	rdb := initRedis(failOpen)
-	script := redislimiter.GetEmbeddedScript()
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	log := newLogger(cfg.LogLevel)
 
-	// Burst limiter (local)
-	burstLimiter := burstlimiter.NewLimiter(20, 50*time.Millisecond)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// Configurable per-route rules
-	cfg := config.Config{
-		Routes: map[string]config.Rule{
-			"/login":      {Limit: 5, Window: time.Minute},
-			"/search":     {Limit: 50, Window: time.Minute},
-			"/playground": {Limit: 100, Window: time.Minute}, // Add playground route default configuration
-		},
-		Default: config.Rule{
-			Limit:  100,
-			Window: time.Minute,
-		},
+	client, err := newRedis(cfg)
+	if err != nil {
+		return err
+	}
+	if client != nil {
+		defer client.Close()
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := client.Ping(pctx).Err(); err != nil {
+			log.Warn("redis not reachable at startup", "addr", cfg.RedisAddr, "err", err, "failure_mode", cfg.FailureMode)
+		} else if err := redislimiter.New(client).Preload(pctx); err != nil {
+			log.Warn("preloading lua scripts failed", "err", err)
+		}
+		cancel()
 	}
 
-	rateLimiter := middleware.NewRateLimitMiddleware(
-		rdb,
-		script,
-		burstLimiter,
-		cfg,
-		failOpen,
-	)
+	a, err := app.New(cfg, client, log)
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	go a.Run(ctx)
 
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "Request allowed")
-	})
-	http.Handle("/", middleware.CORSMiddleware(rateLimiter.Middleware(handler)))
-	http.Handle("/metrics", middleware.CORSMiddleware(metrics.Handler()))
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           a.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 
-	// Dynamic Config Endpoint
-	http.Handle("/api/config", middleware.CORSMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
+	errc := make(chan error, 1)
+	go func() {
+		log.Info("sentinel listening", "addr", cfg.ListenAddr, "failure_mode", cfg.FailureMode,
+			"upstream", cfg.UpstreamURL, "admin_api_writes", cfg.AdminToken != "")
+		errc <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
 		}
-
-		var req struct {
-			Path   string `json:"path"`
-			Limit  int    `json:"limit"`
-			Window int    `json:"window"` // seconds
+	case <-ctx.Done():
+		log.Info("shutting down")
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			return err
 		}
+	}
+	return nil
+}
 
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+// newRedis returns nil when REDIS_ADDR is set to an empty string.
+func newRedis(cfg config.Config) (*redis.Client, error) {
+	if cfg.RedisAddr == "" {
+		return nil, nil
+	}
+	opts := &redis.Options{Addr: cfg.RedisAddr}
+	if strings.HasPrefix(cfg.RedisAddr, "redis://") || strings.HasPrefix(cfg.RedisAddr, "rediss://") {
+		var err error
+		if opts, err = redis.ParseURL(cfg.RedisAddr); err != nil {
+			return nil, err
 		}
+	}
+	opts.DialTimeout = time.Second
+	opts.ReadTimeout = cfg.RedisTimeout
+	opts.WriteTimeout = cfg.RedisTimeout
+	opts.PoolSize = 128
+	opts.MinIdleConns = 16
+	return redis.NewClient(opts), nil
+}
 
-		rateLimiter.UpdateConfig(req.Path, req.Limit, time.Duration(req.Window)*time.Second)
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, "Updated %s: %d reqs / %ds", req.Path, req.Limit, req.Window)
-	})))
-
-	fmt.Println("Server running on :8080")
-	http.ListenAndServe(":8080", nil)
+func newLogger(level string) *slog.Logger {
+	var l slog.Level
+	if err := l.UnmarshalText([]byte(level)); err != nil {
+		l = slog.LevelInfo
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: l}))
+	slog.SetDefault(log)
+	return log
 }
