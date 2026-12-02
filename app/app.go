@@ -93,12 +93,7 @@ func New(cfg config.Config, client redis.UniversalClient, log *slog.Logger) (*Ap
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /readyz", a.ready)
 	mux.Handle("GET /metrics", a.metrics.Handler())
-	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, _ *http.Request) {
-		s := a.metrics.Summary()
-		s.Node, s.BreakerState = a.node, a.breaker.State().String()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(s)
-	})
+	mux.HandleFunc("GET /api/stats", a.statsHandler)
 	mux.Handle("/api/config", rl.Wrap(&admin.Handler{Rules: a.rules, Token: cfg.AdminToken, Metrics: a.metrics, Log: log}))
 	mux.Handle("/", rl.Wrap(upstream))
 
@@ -163,8 +158,15 @@ func (a *App) Handler() http.Handler { return a.handler }
 // Rules exposes the rule store (used by tests).
 func (a *App) Rules() *rules.Store { return a.rules }
 
-// Run keeps rules in sync with other nodes until ctx is cancelled.
-func (a *App) Run(ctx context.Context) { a.rules.Watch(ctx) }
+// Run keeps rules in sync with other nodes and publishes this node's stats
+// until ctx is cancelled.
+func (a *App) Run(ctx context.Context) {
+	go a.reportStats(ctx)
+	a.rules.Watch(ctx)
+}
+
+// SetNodeName overrides the hostname used to identify this node (tests).
+func (a *App) SetNodeName(name string) { a.node = name }
 
 // Close stops background goroutines.
 func (a *App) Close() {

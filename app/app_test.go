@@ -341,3 +341,41 @@ func BenchmarkRequest(b *testing.B) {
 		}
 	})
 }
+
+// /api/stats on any node reports totals for the whole cluster.
+func TestClusterStats(t *testing.T) {
+	f := redistest.NewFake(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	nodeA, nodeB := newApp(t, testConfig(), f.Client), newApp(t, testConfig(), f.Client)
+	nodeA.SetNodeName("node-a")
+	nodeB.SetNodeName("node-b")
+	countAllowed(nodeA.Handler(), "/login", 2)
+	countAllowed(nodeB.Handler(), "/login", 5) // 1 allowed, 4 blocked: the quota is shared
+	go nodeB.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	var s app.ClusterStats
+	for {
+		_ = json.Unmarshal(do(nodeA.Handler(), "GET", "/api/stats", "").Body.Bytes(), &s)
+		if len(s.Nodes) == 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if s.Scope != "cluster" || len(s.Nodes) != 2 || s.Nodes[0].Node != "node-a" || s.Nodes[1].Node != "node-b" {
+		t.Fatalf("stats = %+v", s)
+	}
+	if s.Allowed != 3 || s.Blocked != 4 || s.Routes["/login"].Blocked != 4 {
+		t.Fatalf("totals allowed=%d blocked=%d routes=%v, want 3, 4", s.Allowed, s.Blocked, s.Routes)
+	}
+}
+
+func TestStatsWithoutRedis(t *testing.T) {
+	h := newApp(t, testConfig(), nil).Handler()
+	var s app.ClusterStats
+	_ = json.Unmarshal(do(h, "GET", "/api/stats", "").Body.Bytes(), &s)
+	if s.Scope != "node" || len(s.Nodes) != 1 {
+		t.Fatalf("stats = %+v", s)
+	}
+}
