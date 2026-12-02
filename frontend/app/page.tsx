@@ -78,9 +78,11 @@ export default function Home() {
             Dashboard <span className="text-primary">Overview</span>
           </h1>
           <p className="text-gray-400">
-            {stats.scope === "cluster"
-              ? `Cluster-wide totals across ${stats.nodes.length} node${stats.nodes.length === 1 ? "" : "s"}`
-              : "Single node (Redis unavailable, cluster view off)"}
+            {!isConnected
+              ? `Cannot reach the Sentinel API at ${API_URL}/api/stats`
+              : stats.scope === "cluster"
+                ? `Cluster-wide totals across ${stats.nodes.length} node${stats.nodes.length === 1 ? "" : "s"}`
+                : "Single node (Redis unavailable, cluster view off)"}
           </p>
         </div>
         <div
