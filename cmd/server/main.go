@@ -12,11 +12,11 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/Vedant/distributed-rate-limiter/config"
-	burstlimiter "github.com/Vedant/distributed-rate-limiter/limiter/burst"
-	redislimiter "github.com/Vedant/distributed-rate-limiter/limiter/redis"
-	"github.com/Vedant/distributed-rate-limiter/metrics"
-	"github.com/Vedant/distributed-rate-limiter/middleware"
+	"github.com/Vedant1703/Sentinel/config"
+	burstlimiter "github.com/Vedant1703/Sentinel/limiter/burst"
+	redislimiter "github.com/Vedant1703/Sentinel/limiter/redis"
+	"github.com/Vedant1703/Sentinel/metrics"
+	"github.com/Vedant1703/Sentinel/middleware"
 )
 
 func initRedis(failOpen bool) *redis.Client {

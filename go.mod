@@ -1,4 +1,4 @@
-module github.com/Vedant/distributed-rate-limiter
+module github.com/Vedant1703/Sentinel
 
 go 1.22
 
