@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 2s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: latest
+      - name: Test (race detector, real Redis + miniredis)
+        env:
+          REDIS_TEST_ADDR: localhost:6379
+        run: go test -race -count=1 -coverprofile=coverage.out -coverpkg=./... ./...
+      - name: Coverage
+        run: go tool cover -func=coverage.out | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Benchmarks (smoke)
+        env:
+          REDIS_TEST_ADDR: localhost:6379
+        run: go test -run '^$' -bench . -benchtime=2000x ./... | tee -a "$GITHUB_STEP_SUMMARY"
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: [backend]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - name: Cluster smoke test
+        run: |
+          docker compose up -d --build --wait redis sentinel-1 sentinel-2 sentinel-3 lb
+          for i in $(seq 1 7); do curl -s -o /dev/null -w "%{http_code}\n" localhost:8080/login; done | tee codes.txt
+          test "$(grep -c 200 codes.txt)" = 5 && test "$(grep -c 429 codes.txt)" = 2
+      - name: Logs
+        if: always()
+        run: docker compose logs --no-color sentinel-1 | tail -50
