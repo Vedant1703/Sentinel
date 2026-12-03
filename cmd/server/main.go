@@ -95,8 +95,11 @@ func run() error {
 	return nil
 }
 
-// newRedis returns nil when REDIS_ADDR is set to an empty string.
-func newRedis(cfg config.Config) (*redis.Client, error) {
+// newRedis returns a nil interface when REDIS_ADDR is set to an empty
+// string. It returns the interface type, not *redis.Client, on purpose: a
+// nil *redis.Client stored in an interface is not == nil, and the app would
+// then try to use it.
+func newRedis(cfg config.Config) (redis.UniversalClient, error) {
 	if cfg.RedisAddr == "" {
 		return nil, nil
 	}
