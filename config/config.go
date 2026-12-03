@@ -86,6 +86,7 @@ type Config struct {
 	ListenAddr     string          `yaml:"listen_addr"`
 	RedisAddr      string          `yaml:"redis_addr"`
 	RedisTimeout   time.Duration   `yaml:"redis_timeout"`
+	RedisPoolSize  int             `yaml:"redis_pool_size"`
 	FailureMode    FailureMode     `yaml:"failure_mode"`
 	AdminToken     string          `yaml:"-"` // only from the environment, never a file
 	AllowedOrigins []string        `yaml:"allowed_origins"`
@@ -104,6 +105,7 @@ func Defaults() Config {
 		ListenAddr:     ":8080",
 		RedisAddr:      "localhost:6379",
 		RedisTimeout:   50 * time.Millisecond,
+		RedisPoolSize:  128,
 		FailureMode:    FailLocal,
 		AllowedOrigins: []string{"http://localhost:3000"},
 		IdentityHeader: "X-User-ID",
@@ -165,6 +167,9 @@ func (c Config) Validate() error {
 	if c.RedisTimeout <= 0 {
 		errs = append(errs, errors.New("redis_timeout must be positive"))
 	}
+	if c.RedisPoolSize < 1 {
+		errs = append(errs, errors.New("redis_pool_size must be positive"))
+	}
 	if c.Burst.Enabled && (c.Burst.Capacity < 1 || c.Burst.Rate <= 0) {
 		errs = append(errs, errors.New("burst capacity and rate must be positive"))
 	}
@@ -172,6 +177,11 @@ func (c Config) Validate() error {
 }
 
 func applyEnv(c *Config) error {
+	// Hosting platforms (Render, Heroku, Cloud Run, ...) say which port to
+	// listen on in PORT. An explicit LISTEN_ADDR still wins.
+	if v, ok := os.LookupEnv("PORT"); ok && v != "" {
+		c.ListenAddr = ":" + v
+	}
 	str := map[string]*string{
 		"LISTEN_ADDR":     &c.ListenAddr,
 		"REDIS_ADDR":      &c.RedisAddr,
@@ -184,6 +194,10 @@ func applyEnv(c *Config) error {
 		if v, ok := os.LookupEnv(name); ok {
 			*dst = v
 		}
+	}
+	// "none" turns per-user identities off: clients are keyed by IP only.
+	if strings.EqualFold(c.IdentityHeader, "none") {
+		c.IdentityHeader = ""
 	}
 	if v, ok := os.LookupEnv("FAILURE_MODE"); ok {
 		c.FailureMode = FailureMode(v)
@@ -200,6 +214,13 @@ func applyEnv(c *Config) error {
 			return fmt.Errorf("REDIS_TIMEOUT: %w", err)
 		}
 		c.RedisTimeout = d
+	}
+	if v, ok := os.LookupEnv("REDIS_POOL_SIZE"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("REDIS_POOL_SIZE: %w", err)
+		}
+		c.RedisPoolSize = n
 	}
 	if v, ok := os.LookupEnv("BURST_ENABLED"); ok {
 		b, err := strconv.ParseBool(v)

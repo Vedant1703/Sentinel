@@ -113,8 +113,8 @@ func newRedis(cfg config.Config) (redis.UniversalClient, error) {
 	opts.DialTimeout = time.Second
 	opts.ReadTimeout = cfg.RedisTimeout
 	opts.WriteTimeout = cfg.RedisTimeout
-	opts.PoolSize = 128
-	opts.MinIdleConns = 16
+	opts.PoolSize = cfg.RedisPoolSize
+	opts.MinIdleConns = min(16, cfg.RedisPoolSize/4)
 	return redis.NewClient(opts), nil
 }
 

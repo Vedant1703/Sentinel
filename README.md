@@ -188,14 +188,15 @@ Settings come from built-in defaults, then a YAML file ([example](config/sentine
 | --- | --- | --- |
 | `REDIS_ADDR` | `localhost:6379` | `host:port` or `redis://` / `rediss://` URL. Set it to an empty string to run without Redis |
 | `REDIS_TIMEOUT` | `50ms` | Per-check timeout |
+| `REDIS_POOL_SIZE` | `128` | Max Redis connections per node |
 | `FAILURE_MODE` | `local` | `local`, `open` or `closed` |
 | `UPSTREAM_URL` | *(none)* | Reverse-proxy allowed requests here |
 | `ADMIN_TOKEN` | *(none)* | Enables rule changes |
 | `TRUSTED_PROXIES` | *(none)* | Comma-separated IPs/CIDRs allowed to set `X-Forwarded-For` and the identity header |
-| `IDENTITY_HEADER` | `X-User-ID` | Per-user limits when set by a trusted proxy |
+| `IDENTITY_HEADER` | `X-User-ID` | Per-user limits when set by a trusted proxy; `none` keys clients by IP only |
 | `ALLOWED_ORIGINS` | `http://localhost:3000` | CORS origins; `*` allows any |
 | `BURST_ENABLED` | `true` | Per-node burst layer (capacity and rate in the YAML file) |
-| `LISTEN_ADDR`, `LOG_LEVEL` | `:8080`, `info` | |
+| `LISTEN_ADDR`, `LOG_LEVEL` | `:8080`, `info` | `PORT` (set by most hosts) is used when `LISTEN_ADDR` is not |
 
 ---
 
@@ -224,16 +225,14 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt, vet, gol
 
 ## Deployment
 
-The backend image is stateless and runs on any container host with a Redis reachable from it (managed Redis via `rediss://` URLs works). Set these in your host's environment:
+The dashboard is on Vercel. The API and Redis deploy to Render from [`render.yaml`](render.yaml), redeploying on every push to `main`:
 
-| Variable | Why |
-| --- | --- |
-| `REDIS_ADDR` | Shared Redis for all nodes |
-| `ALLOWED_ORIGINS` | Your dashboard's URL, e.g. `https://sentinel.example.com`, or browsers will block its requests |
-| `ADMIN_TOKEN` | A long random string; without it the Config page is read-only |
-| `TRUSTED_PROXIES` | Your platform's load-balancer range, so client IPs come from `X-Forwarded-For`. Leave it empty if unsure: everyone behind the proxy then shares one quota, which is safe but strict |
+1. In Render, choose **New → Blueprint** and select this repository. This creates `sentinel-api` (Docker, free plan) and `sentinel-redis` (Key Value, free plan, private network only).
+2. When prompted, set `ALLOWED_ORIGINS` to the dashboard's URL, e.g. `https://sentinel.vercel.app`. Separate several URLs with commas.
+3. In Vercel, set `NEXT_PUBLIC_API_URL` to the API's URL (e.g. `https://sentinel-api.onrender.com`) and redeploy. The value is baked in at build time.
+4. To edit rules from the Config page, copy `ADMIN_TOKEN` from the API's **Environment** tab in Render.
 
-Build the dashboard with `NEXT_PUBLIC_API_URL` pointing at the backend. The dashboard polls `GET /api/stats`; Prometheus scrapes `GET /metrics`.
+Free-tier caveats: the API sleeps after 15 minutes without traffic and takes about a minute to wake. Free Key Value has no persistence, so runtime rule overrides reset when it restarts (rules from the config file are unaffected).
 
 ## License
 

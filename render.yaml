@@ -1,0 +1,46 @@
+# Render Blueprint: the Sentinel API plus a Redis-compatible Key Value store.
+# Render dashboard -> New -> Blueprint -> pick this repository.
+# Docs: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: sentinel-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile.backend
+    dockerContext: .
+    plan: free
+    region: oregon
+    branch: main
+    autoDeployTrigger: commit
+    healthCheckPath: /healthz
+    envVars:
+      - key: REDIS_ADDR
+        fromService:
+          type: keyvalue
+          name: sentinel-redis
+          property: connectionString
+      # Free Key Value allows 50 connections.
+      - key: REDIS_POOL_SIZE
+        value: "40"
+      # Render's proxy is the only thing that can reach the service, and it
+      # appends the real client IP to X-Forwarded-For from a private address.
+      - key: TRUSTED_PROXIES
+        value: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+      # Render passes client headers through unchanged, so a user-ID header
+      # could be forged. Identify clients by IP only.
+      - key: IDENTITY_HEADER
+        value: none
+      - key: FAILURE_MODE
+        value: local
+      # Read it in the dashboard (Environment tab) to use the Config page.
+      - key: ADMIN_TOKEN
+        generateValue: true
+      # Your Vercel URL(s), comma-separated, e.g. https://sentinel.vercel.app
+      - key: ALLOWED_ORIGINS
+        sync: false
+
+  - type: keyvalue
+    name: sentinel-redis
+    plan: free
+    region: oregon
+    ipAllowList: [] # private network only
+    maxmemoryPolicy: allkeys-lru

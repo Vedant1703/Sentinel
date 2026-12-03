@@ -75,6 +75,30 @@ routes:
 	}
 }
 
+func TestPlatformPort(t *testing.T) {
+	t.Setenv("PORT", "10000")
+	t.Setenv("REDIS_POOL_SIZE", "40")
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ListenAddr != ":10000" || cfg.RedisPoolSize != 40 {
+		t.Fatalf("listen=%q pool=%d, want :10000 and 40", cfg.ListenAddr, cfg.RedisPoolSize)
+	}
+	t.Setenv("IDENTITY_HEADER", "none")
+	if cfg, _ = config.Load(""); cfg.IdentityHeader != "" {
+		t.Fatalf("IDENTITY_HEADER=none should disable it, got %q", cfg.IdentityHeader)
+	}
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:9000")
+	if cfg, _ = config.Load(""); cfg.ListenAddr != "127.0.0.1:9000" {
+		t.Fatalf("LISTEN_ADDR should win over PORT, got %q", cfg.ListenAddr)
+	}
+	t.Setenv("REDIS_POOL_SIZE", "0")
+	if _, err := config.Load(""); err == nil {
+		t.Fatal("pool size 0 accepted")
+	}
+}
+
 func TestLoadRejectsInvalid(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bad.yaml")
 	_ = os.WriteFile(path, []byte("routes:\n  nope:\n    limit: 0\n    window: 1s\n"), 0o600)
