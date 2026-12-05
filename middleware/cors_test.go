@@ -44,4 +44,14 @@ func TestCORS(t *testing.T) {
 	if w.Header().Get("Access-Control-Allow-Origin") != "https://anything.example" {
 		t.Fatal("wildcard did not allow origin")
 	}
+
+	// A trailing slash or different case in the configured value still matches.
+	sloppy := middleware.CORS([]string{"HTTPS://Good.example/"})(ok)
+	r = httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("Origin", "https://good.example")
+	w = httptest.NewRecorder()
+	sloppy.ServeHTTP(w, r)
+	if w.Header().Get("Access-Control-Allow-Origin") != "https://good.example" {
+		t.Fatal("origin with trailing slash or different case not matched")
+	}
 }
